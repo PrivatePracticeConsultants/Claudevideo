@@ -1055,6 +1055,27 @@ Downloads and files:
 - **"fee for service" / "fee_schedule"** spelled differently by a payer no
   longer drop rates.
 
+## What changed in version 0.9.3
+
+Checked for stores of tens of billions of rates.
+
+- **Growth, Rate changes, Leaderboard and Leads are now prepared for you.**
+  Like the Market overview, any of these you waited on for more than a few
+  seconds — with your exact filters — is remembered, and prepared in the
+  background when the app starts and after every data update. On a very big
+  store the national Growth screen takes minutes to compute; it now opens
+  instantly once prepared.
+- **Big updates no longer slow down more and more as the store grows.** Two
+  steps of the analytics update — the practice-name directory, and the list
+  of which clinicians bill under which practice — did work that grew with the
+  square of the store's size. Both now do the same work in one pass (the
+  results are identical, checked line by line).
+- **What is still slow on a very large store:** looking up ONE clinician by
+  NPI (the Rates search by NPI, the NPI drawer, "check a rate" by NPI) reads
+  every file that lists that clinician — about 20 seconds on a 900-million-
+  rate test store, and minutes at tens of billions. Searches by practice,
+  payer, code and state are not affected.
+
 ## What changed in version 0.9.2
 
 - **"skip" now moves a file to its own "retry in 24 h" group.** The next

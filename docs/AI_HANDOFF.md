@@ -972,6 +972,46 @@ Pinned by `tests/mrfx/test_review14.py` (every Group 1-3 case fails on
   paste is durable (`meta('pending_paste')`, `resume_pending_paste`). A
   hospital of an already-loaded name from another file is refused.
 
+### 0.9.3 additions (Dec 10, 2026) — checked toward tens of billions
+
+Method: `scratchpad/scale/gen_store.py` makes stores whose rows are DISTINCT
+(30,000 practices x 4 clinicians x 25 codes, 3 months, each payer-month
+published as N repeating plan files — how real raw counts balloon). Store A:
+114 M rates / 14.3 M spine; store B: 913 M / 28.5 M (8x raw, 2x spine).
+`drive.py` times 27 main screens cold/warm; `ab_build.py` runs old vs new
+code on one store. (0.9.0's 2 B test used byte copies: the spine never grew.)
+
+- What grows with what (A -> B): screens over the spine ~2x (national
+  Growth 8.9 -> 21.8 s, overview 3.7 -> 6.7 s, Rate changes 4.7 -> 9.9 s;
+  warm: milliseconds — Store.cached / saved answers); single-NPI reads ~8.7x
+  with the raw rows (Rates q=NPI 2.7 -> 23.5 s, NPI drawer 2.1 -> 18.6 s,
+  validate 0.2 -> 1.5 s); everything else < 0.5 s on both. Full build
+  118 -> 777 s (linear). At a 1 GB budget on B every screen still answered
+  (spilled 4.5 GB; national Growth 55 s): no out-of-memory class found.
+- **Directory source collapsed** (`_dir_source`): pieces are grouped
+  separately, so the source held each pair once PER PIECE (A: 3.67 M rows
+  for 120 k pairs) and every directory slice read all of it — slices x
+  source, both proportional to raw rows. One more GROUP BY (sum n) in the
+  transaction that marks it ready. B: directory identical (row hash), 61.4
+  -> 57.2 s; the quadratic term is small at 1 B and projected at hours by 43 B.
+- **Full pairs merge in one read** (`_write_pairs`): k hash passes each
+  re-read the whole input; now `COPY ... PARTITION_BY (cls)` writes the
+  input out by class once and each class is aggregated alone. B, 60.5 M
+  kept rows forced into 21 classes: 25.8 -> 5.6 s, output identical (rows
+  and order). A full merge follows any replaced or removed part (a monthly
+  re-download of a same-named file), so this ran often.
+- **Warm-up learns POST analyses** (`warmup.POST_LEARNABLE`: trajectory,
+  changes, leaderboard, leads — read-only, Store.cached): remembered with
+  their JSON body when slow, replayed at launch and after updates. Live on
+  B: national Growth 18.1 s at first; after a restart with the saved
+  answers dropped, prepared 21 s after start, then 0.0 s for the user.
+- Known and NOT changed: a single NPI's rows are spread over every row
+  group of every part that lists it (payer files list each clinician under
+  each code), so no Parquet statistic can skip them; exact answers need a
+  read of those parts (B: 504 of 720 parts, 4 s to count, 21 s to read all
+  columns). The remedy is an NPI-ordered derived table — a design change,
+  offered, not done.
+
 ### 0.9.2 additions (Nov 19, 2026) — skip = "retry in 24 h", then one try
 
 - `Store.skip_download(url_id, hours=SKIP_RETRY_HOURS)`: signals the cancel
