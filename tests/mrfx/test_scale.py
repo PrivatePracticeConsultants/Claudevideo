@@ -11,6 +11,7 @@ bit for bit.
 """
 from __future__ import annotations
 
+import json
 import random
 
 import duckdb
@@ -522,3 +523,37 @@ def test_distinct_rate_npis_file_is_exact_and_incremental(cfg, store, monkeypatc
     with store.connect() as con:
         assert store.unenriched_npis(limit=10 ** 6) == [r[0] for r in con.execute(
             f"SELECT DISTINCT npi FROM ({store_mod._RATE_NPIS_SQL}) ORDER BY npi").fetchall()]
+
+
+# --------------------------------------------------------------------------
+# the name-directory source holds each practice-clinician pair once (0.9.3)
+
+
+def test_the_directory_source_is_collapsed_and_the_directory_unchanged(cfg, store, monkeypatch):
+    """Built in many pieces, the one-pass source used to keep a row per pair
+    PER PIECE (store A, 114 M rates: 3.67 M rows for 120 k pairs) — and every
+    directory slice read all of it, both growing with the raw rows. After the
+    last piece it is grouped once more: each (tin, npi, type, discipline)
+    once, counts summed, and the directory identical to a one-shot build."""
+    from tests.mrfx.test_v081 import _one_shot as one_shot
+    _seed(store)
+    _write(store, "f_P-E.json", "P-E", _recs("P-A", 0))     # P-A's practices, again
+    ref = one_shot(store)
+    monkeypatch.setattr(store, "_rollup_partition_rows", lambda split=1, threads=1: 3)
+    seen = {}
+    real = store._dir_source
+
+    def spy(con, plan, log):
+        got = real(con, plan, log)
+        if got and "rows" not in seen:
+            seen["rows"], seen["keys"], seen["n"] = con.execute(
+                f"SELECT count(*), count(DISTINCT (tin_value, npi, tin_is_really_npi, "
+                f"tin_type, discipline)), sum(n) FROM {got}").fetchone()
+        return got
+    monkeypatch.setattr(store, "_dir_source", spy)
+    store.rebuild_rollups()
+    assert (_spine_rows(store), _dir_rows(store)) == ref
+    assert seen and seen["rows"] == seen["keys"], seen               # each pair once
+    with store.connect() as con:
+        want = con.execute("SELECT count(*) FROM rates WHERE tin_value IS NOT NULL").fetchone()[0]
+    assert seen["n"] == want, "the counts are summed, none lost"

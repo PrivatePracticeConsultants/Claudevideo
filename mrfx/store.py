@@ -6322,7 +6322,37 @@ class Store:
                         pass
                     raise
                 st = nxt
-            save(con, pid)                      # ready: 0.8.1's format
+            # COLLAPSE the pieces (0.9.3): each piece is grouped on its own, so
+            # a practice priced by many payers / files appears once PER PIECE,
+            # and the pieces grow with the raw rows (store A, 114 M rates:
+            # 3.67 M source rows for 120 k practice-clinician pairs). Every
+            # directory slice reads the whole source, and their number grows
+            # with the raw rows too — so the slices cost raw x raw (projected
+            # hours at 43 B). One more GROUP BY (sum of the counts — the only
+            # aggregate the directory reads off the source) leaves each pair
+            # once: the same directory, read from a table the size of the
+            # practices. Done with the "ready" mark in one transaction, so a
+            # kill redoes it.
+            with self.write_lock:       # catalog writes: never race _register_views
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    if len(st["chunks"]) > 1:
+                        con.execute(
+                            f"CREATE OR REPLACE TABLE {DIR_SOURCE_TABLE}__c AS "
+                            "SELECT tin_value, npi, tin_is_really_npi, tin_type, discipline, "
+                            f"sum(n)::BIGINT AS n FROM {DIR_SOURCE_TABLE} "
+                            "GROUP BY tin_value, npi, tin_is_really_npi, tin_type, discipline")
+                        con.execute(f"DROP TABLE {DIR_SOURCE_TABLE}")
+                        con.execute(f"ALTER TABLE {DIR_SOURCE_TABLE}__c RENAME TO "
+                                    f"{DIR_SOURCE_TABLE}")
+                    save(con, pid)              # ready: 0.8.1's format
+                    con.execute("COMMIT")
+                except Exception:
+                    try:
+                        con.execute("ROLLBACK")
+                    except duckdb.Error:
+                        pass
+                    raise
             try:
                 con.execute("CHECKPOINT")
             except duckdb.Error:
@@ -7841,15 +7871,34 @@ class Store:
             shutil.rmtree(work, ignore_errors=True)
             work.mkdir()
             try:
+                # ONE read of the input, written out by hash class (0.9.3):
+                # each pass used to re-read every kept pair for its own class —
+                # k passes x the whole input, which grows as input squared
+                # (k itself grows with the input). Now each class is read
+                # back alone: about three times the input in all.
+                buckets = work / "by_class"
+                con.execute(
+                    "COPY (SELECT tin_value, npi, tin_is_really_npi, c, "
+                    f"hash(tin_value, npi, tin_is_really_npi) % {k} AS cls FROM ({union})) "
+                    f"TO '{sql_path(buckets)}' (FORMAT PARQUET, PARTITION_BY (cls))")
                 outs = []
                 for i in range(k):
+                    part_dir = buckets / f"cls={i}"
+                    if not part_dir.is_dir():
+                        continue                # no pair hashed to this class
                     o = work / f"{i:04d}.parquet"
                     con.execute(
                         "COPY (SELECT tin_value, npi, tin_is_really_npi, sum(c)::BIGINT AS c "
-                        f"FROM ({union}) WHERE hash(tin_value, npi, tin_is_really_npi) % {k} = {i} "
+                        f"FROM read_parquet('{sql_path(part_dir)}/*.parquet') "
                         "GROUP BY tin_value, npi, tin_is_really_npi) "
                         f"TO '{sql_path(o)}' (FORMAT PARQUET)")
                     outs.append(o)
+                if not outs:                    # every input row was absent
+                    con.execute(
+                        "COPY (SELECT NULL::VARCHAR AS tin_value, NULL::VARCHAR AS npi, "
+                        "NULL::BOOLEAN AS tin_is_really_npi, 0::BIGINT AS c WHERE FALSE) "
+                        f"TO '{sql_path(tmp)}' (FORMAT PARQUET)")
+                    return
                 con.execute(
                     "COPY (SELECT * FROM read_parquet(["
                     + ", ".join(f"'{sql_path(o)}'" for o in outs)
