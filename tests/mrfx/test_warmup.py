@@ -104,3 +104,61 @@ def test_the_same_cached_answer_is_computed_once(store):
     with pytest.raises(RuntimeError):
         store.cached("t", "bad", boom)
     assert store.cached("t", "bad", lambda: 7) == 7          # a failure is not remembered
+
+
+def _count_computes(store, name):
+    """Wrap Store.cached: count the times `name` is actually computed."""
+    calls = []
+    real = store.cached
+
+    def spy(n, key, compute, *a, **k):
+        if n == name:
+            return real(n, key, lambda: (calls.append(1), compute())[1], *a, **k)
+        return real(n, key, compute, *a, **k)
+    store.cached = spy
+    return calls
+
+
+def test_a_slow_growth_or_changes_post_is_remembered_with_its_filters(cfg, loaded, monkeypatch):
+    """0.9.3: Growth / Rate changes / Leaderboard / Leads are POSTs — only GETs
+    were learned, so on a huge store they were never prepared and took
+    minutes the first time after every update. A slow one is remembered with
+    its exact JSON body; any other POST (a report, a write) never is; a
+    pre-load is not counted."""
+    import mrfx.warmup as W
+    monkeypatch.setattr(W, "LEARN_MIN_S", 0.0)
+    client = TestClient(create_app(cfg, loaded), base_url="http://localhost")
+    body = {"market": {"therapy_only": False}, "min_codes": 1}
+    assert client.post("/api/leaderboard", json=body).status_code == 200
+    assert client.post("/api/leads", json={"market": {}, "min_codes": 1}).status_code == 200
+    assert client.post("/api/benchmark/market",
+                       json={"subject": "", "market": {"month": "latest"}}).status_code == 200
+    assert client.post("/api/leaderboard", json={"market": {}, "min_codes": 1},
+                       headers={"x-mrfx-warm": "1"}).status_code == 200
+    rows = json.loads((loaded.dir / "warm_urls.json").read_text())
+    assert [(r["url"], r.get("method"), r.get("body")) for r in rows] == [
+        ("/api/leads", "POST", {"market": {}, "min_codes": 1}),
+        ("/api/leaderboard", "POST", body)]
+    got = plan(loaded.dir)
+    assert {"url": "/api/leaderboard", "body": body} in got
+    assert got[:len(DEFAULT_URLS)] == list(DEFAULT_URLS)
+    # the same question again moves to the front, once
+    assert client.post("/api/leaderboard", json=body).status_code == 200
+    rows = json.loads((loaded.dir / "warm_urls.json").read_text())
+    assert [r["url"] for r in rows] == ["/api/leaderboard", "/api/leads"]
+
+
+def test_warm_replays_a_remembered_analysis_and_fills_its_cache(cfg, loaded):
+    body = {"market": {"therapy_only": False}, "min_codes": 1}
+    remember(loaded.dir, "/api/leaderboard", 30.0, body)
+    remember(loaded.dir, "/api/report/pitch", 30.0, {"subject": "x"})     # never
+    remember(loaded.dir, "/api/leaderboard", 1.0, {"market": {"state": "KS"}})  # fast: never
+    calls = _count_computes(loaded, "leads.compute_leaderboard")
+    client = TestClient(create_app(cfg, loaded), base_url="http://localhost")
+    items = [u for u in plan(loaded.dir) if isinstance(u, dict)]
+    assert items == [{"url": "/api/leaderboard", "body": body}]
+    got = warm("http://localhost", items, client=client)
+    assert all(not isinstance(v, str) for v in got.values()), got
+    assert len(calls) == 1
+    assert client.post("/api/leaderboard", json=body).status_code == 200
+    assert len(calls) == 1, "the user's screen opened from the prepared answer"
